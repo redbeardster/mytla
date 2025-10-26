@@ -214,7 +214,35 @@ ConsistentAllocation ==
     \A node \in NodeID:
         nodeAllocated[node] = Cardinality({p \in DOMAIN runningPods: runningPods[p] = node})
 
+(* == ВРЕМЕННЫЕ СВОЙСТВА (LIVENESS) == *)
+
+(* L1: Под в конечном счете будет размещен, если есть подходящая нода *)
+PodEventuallyScheduled(pod) ==
+    <>(\E node \in NodeID: runningPods[pod] = node)
+
+(* L2: Под не остается вечно в очереди, если может быть размещен *)
+NoStarvation ==
+    \A pod \in PodID:
+        ((\E node \in NodeID: CanSchedule(pod, node) /\ pod \in pendingPods) ~> PodEventuallyScheduled(pod))
+
+(* L3: Система в конечном счете обрабатывает все вытеснения *)
+EvictionsEventuallyProcessed ==
+    \A pod \in PodID:
+        (pod \in evictionQueue ~> pod \notin evictionQueue)
+
+(* == PROPERTIES секция для TLC == *)
+Properties ==
+    /\ NoStarvation
+    /\ EvictionsEventuallyProcessed
+
+(* == FAIRNESS CONDITIONS == *)
+WeakFairness ==
+    /\ \A pod \in PodID, node \in NodeID: WF_vars(TrySchedule(pod, node))
+    /\ \A pod \in PodID: WF_vars(EvictPod(pod))
+
 (* == Спецификация == *)  
-Spec == Init /\ [][Next]_vars
+\* Spec == Init /\ [][Next]_vars
+(* == Спецификация == *)  
+Spec == Init /\ [][Next]_vars /\ WeakFairness
 
 ====
