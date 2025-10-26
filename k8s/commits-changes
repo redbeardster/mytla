@@ -1,0 +1,56 @@
+====
+version  1.1
+---
+🔍 PDB Error Analysis:
+State 3:
+    pdbMinAvailable = 2 (requires 2 running protected pods)
+    protectedPods = {p1, p2} (2 protected pods)
+    runningPods = (p1 :> n1 @@ p2 :> "None" ...) - only p1 is running!
+    CurrentlyRunningProtectedPods = {p1} (only 1 running protected pod)
+
+Violation: Cardinality({p1}) = 1 < 2 → PDB violation!
+
+🐛 Root of the problem:
+    Our PDB check has the condition:
+
+        /\CurrentlyRunningProtectedPods /= {} \* AT LEAST ONE protected pod WAS running
+
+    But in state 3:
+        Cardinality(protectedPods) = 2 >= 2 ✅
+        protectedPods /= {} ✅
+        CurrentlyRunningProtectedPods /= {} ✅ ({p1} is not empty)
+        Cardinality(CurrentlyRunningProtectedPods) = 1 < 2 ❌
+
+The PDB is indeed broken! The system requires 2 running protected pods, but there is only 1.
+
+🎯 This is exactly the error we were looking for!
+The system is in a state where:
+
+PDB requires a minimum of 2 running protected pods
+But only 1 pod is running
+The remaining pods cannot be started due to insufficient resources (only 2 slots on the node)
+
+📈 What this proves:
+✅ The model works - it finds real problems
+
+✅ Liveness properties are violated - pod p2 will never be started due to insufficient resources
+
+✅ PDB may be violated due to misconfiguration
+
+🔧 Possible solutions:
+1. Relax PDB checking (not recommended)
+
+EffectivePDBViolated ==
+/\ pdbMinAvailable > 0
+/\ protectedPods /= {}
+/\ Cardinality(protectedPods) >= pdbMinAvailable
+/\ Cardinality(CurrentlyRunningProtectedPods) < pdbMinAvailable
+/\ \* Only if there WERE enough pods (removed the condition)
+2. Modify the scenario to avoid deadlock
+
+(* Increase capacity or reduce PDB requirement *)
+CONSTANTS
+NodeID = {n1, n2} \* 2 nodes instead of 1
+PodID = {p1, p2, p3} \* Fewer pods
+3. Leave as is - this demonstrates a real problem!
+I recommend leaving the error - it illustrates an important point: PDB requirements must be realistic relative to available resources.

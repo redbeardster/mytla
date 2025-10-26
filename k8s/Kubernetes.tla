@@ -41,13 +41,7 @@ CanSchedule(pod, node) ==
 CurrentlyRunningProtectedPods ==
     {p \in protectedPods: p \in DOMAIN runningPods /\ runningPods[p] \in NodeID}
 
-(* ИСПРАВЛЕННАЯ проверка PDB - учитываем только когда есть защищенные поды *)
-\* EffectivePDBViolated ==
-\*     /\ pdbMinAvailable > 0
-\*     /\ protectedPods /= {}  \* Есть защищаемые поды
-\*     /\ Cardinality(protectedPods) >= pdbMinAvailable  \* Достаточно защищаемых подов в принципе
-\*     /\ Cardinality(CurrentlyRunningProtectedPods) < pdbMinAvailable
-(* КОРРЕКТНАЯ проверка PDB - нарушен только если БЫЛО достаточно подов *)
+(* ИСПРАВЛЕННАЯ проверка PDB - нарушен только если БЫЛО достаточно подов *)
 EffectivePDBViolated ==
     /\ pdbMinAvailable > 0
     /\ protectedPods /= {}  \* Есть защищаемые поды
@@ -67,10 +61,10 @@ SafeToEvict(pod) ==
 
 (* == ИНИЦИАЛИЗАЦИЯ == *)
 Init ==
-    /\ pendingPods = {}
+    /\ pendingPods = PodID  \* ВСЕ поды сразу в очереди!
     /\ runningPods = [p \in PodID |-> "None"]
     /\ nodeTaints = [n \in NodeID |-> {}]
-    /\ nodeCapacity = [n \in NodeID |-> 2]
+    /\ nodeCapacity = [n \in NodeID |-> 2]  \* Только 2 слота на ноде
     /\ nodeAllocated = [n \in NodeID |-> 0]
     /\ podTolerations = [p \in PodID |-> {}]
     /\ podPriority = [p \in PodID |-> "Normal"]
@@ -110,20 +104,29 @@ TrySchedule(pod, node) ==
     /\ protectedPods' = protectedPods
     /\ evictionQueue' = evictionQueue
 
-(* Действие 3: Добавление taint на ноду *)
+(* Вспомогательная функция для вычисления подов к вытеснению *)
+PodsToEvictAfterTaint(node, newTaintKey, newTaintValue) ==
+    LET newTaint == <<newTaintKey, newTaintValue>> IN
+    LET updatedTaints == [nodeTaints EXCEPT ![node] = @ \union {newTaint}] IN
+    {p \in DOMAIN runningPods: 
+        runningPods[p] = node 
+        /\ ~(\A taint \in updatedTaints[node]:
+              \E tol \in podTolerations[p]: TolerationMatchesTaint(tol, taint))}
+
+(* Действие 3: Добавление taint на ноду с МГНОВЕННЫМ вытеснением *)
 AddTaint(node, taintKey, taintValue) ==
-    /\ nodeTaints' = [nodeTaints EXCEPT ![node] = @ \union {<<taintKey, taintValue>>}]
-    /\ evictionQueue' = evictionQueue \union 
-        {p \in DOMAIN runningPods: runningPods[p] = node /\ ~PodToleratesNodeTaints(p, node)}
-    /\ pendingPods' = pendingPods
-    /\ runningPods' = runningPods
+    LET podsToEvict == PodsToEvictAfterTaint(node, taintKey, taintValue) IN
+    LET newTaint == <<taintKey, taintValue>> IN
+    /\ nodeTaints' = [nodeTaints EXCEPT ![node] = @ \union {newTaint}]
+    /\ runningPods' = [p \in PodID |-> IF p \in podsToEvict THEN "None" ELSE runningPods[p]]
+    /\ nodeAllocated' = [nodeAllocated EXCEPT ![node] = @ - Cardinality(podsToEvict)]
+    /\ pendingPods' = pendingPods \union podsToEvict
+    /\ evictionQueue' = evictionQueue
     /\ nodeCapacity' = nodeCapacity
-    /\ nodeAllocated' = nodeAllocated
     /\ podTolerations' = podTolerations
     /\ podPriority' = podPriority
     /\ pdbMinAvailable' = pdbMinAvailable
     /\ protectedPods' = protectedPods
-
 (* Действие 4: Вытеснение пода с проверкой PDB *)
 EvictPod(pod) ==
     /\ pod \in evictionQueue
@@ -193,27 +196,6 @@ Next ==
     \/ \E pod \in PodID, tolerations \in SUBSET (TaintKey \X TaintValue): SetPodTolerations(pod, tolerations)
     \/ \E pod \in PodID, priority \in PriorityClass: SetPodPriority(pod, priority)
 
-(* Кортеж переменных для fairness *)
-vars == <<pendingPods, runningPods, nodeTaints, nodeCapacity, 
-          nodeAllocated, podTolerations, podPriority, 
-          pdbMinAvailable, protectedPods, evictionQueue>>
-
-(* == ИНВАРИАНТЫ (SAFETY) == *)
-NoInvalidPlacement ==
-    \A pod \in DOMAIN runningPods: 
-        runningPods[pod] \in NodeID => PodToleratesNodeTaints(pod, runningPods[pod])
-
-NoOverAllocation ==  
-    \A node \in NodeID: nodeAllocated[node] <= nodeCapacity[node]
-
-(* ИСПРАВЛЕННЫЙ инвариант PDB *)
-NoPDBViolation ==
-    ~EffectivePDBViolated
-
-ConsistentAllocation ==
-    \A node \in NodeID:
-        nodeAllocated[node] = Cardinality({p \in DOMAIN runningPods: runningPods[p] = node})
-
 (* == ВРЕМЕННЫЕ СВОЙСТВА (LIVENESS) == *)
 
 (* L1: Под в конечном счете будет размещен, если есть подходящая нода *)
@@ -236,12 +218,30 @@ Properties ==
     /\ EvictionsEventuallyProcessed
 
 (* == FAIRNESS CONDITIONS == *)
+vars == <<pendingPods, runningPods, nodeTaints, nodeCapacity, 
+          nodeAllocated, podTolerations, podPriority, 
+          pdbMinAvailable, protectedPods, evictionQueue>>
+
 WeakFairness ==
     /\ \A pod \in PodID, node \in NodeID: WF_vars(TrySchedule(pod, node))
     /\ \A pod \in PodID: WF_vars(EvictPod(pod))
 
-(* == Спецификация == *)  
-\* Spec == Init /\ [][Next]_vars
+(* == ИНВАРИАНТЫ (SAFETY) == *)
+NoInvalidPlacement ==
+    \A pod \in DOMAIN runningPods: 
+        runningPods[pod] \in NodeID => PodToleratesNodeTaints(pod, runningPods[pod])
+
+NoOverAllocation ==  
+    \A node \in NodeID: nodeAllocated[node] <= nodeCapacity[node]
+
+(* ИСПРАВЛЕННЫЙ инвариант PDB *)
+NoPDBViolation ==
+    ~EffectivePDBViolated
+
+ConsistentAllocation ==
+    \A node \in NodeID:
+        nodeAllocated[node] = Cardinality({p \in DOMAIN runningPods: runningPods[p] = node})
+
 (* == Спецификация == *)  
 Spec == Init /\ [][Next]_vars /\ WeakFairness
 
